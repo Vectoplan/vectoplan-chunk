@@ -9,8 +9,8 @@ Terrain and overlays deliberately have different responsibilities:
 Overlay definitions come from ``VECTOPLAN_CHUNK_GEODATA_OVERLAYS_JSON`` and
 may be replaced or patched per concrete world through
 ``WorldInstance.metadata_json['geodataOverlays']``.  The first supported render
-mode is ``surface-lines``.  The contract is intentionally versioned so raster,
-volume and object renderers can be added without coupling them to terrain.
+mode is ``surface-lines``. Watercourse ribbons and classified water polygons
+remain derived visual geometry, separate from voxel commands and flood extents.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from src.georeferencing.frame_contract import earth_grid_frame_contract
 
 OVERLAY_SCHEMA_VERSION = "geodata-overlays.v1"
 SUPPORTED_RENDER_MODE = "surface-lines"
-SUPPORTED_RENDER_MODES = frozenset((SUPPORTED_RENDER_MODE, "surface-ribbons"))
+SUPPORTED_RENDER_MODES = frozenset((SUPPORTED_RENDER_MODE, "surface-ribbons", "water-polygons", "bridge-decks"))
 DEFAULT_OVERLAY_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "id": "parcel-boundaries",
@@ -97,6 +97,31 @@ DEFAULT_OVERLAY_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "role": "street-network",
             "classificationSource": True,
         },
+    },
+    {
+        "id": "watercourses", "datasetId": "hochwassergefahren", "label": "Fliessgewaesser", "enabled": True,
+        "source": {"kind": "geoserver-wfs", "workspace": "public", "typeName": "public:hochwassergefahren",
+                   "srsName": "EPSG:4326", "geometryMode": "watercourse-centerlines", "versionPolicy": "wfs-live"},
+        "renderer": {"kind": "water-polygons", "style": {"color": "#3c91b5", "opacity": 1.0,
+                     "surfaceWidth": 6.0, "verticalOffset": 0.12, "sampleStep": 1.0}},
+        "semantics": {"role": "watercourse", "classificationSource": True},
+    },
+    {
+        "id": "water-areas", "datasetId": "flurstuecke", "label": "Klassifizierte Wasserflaechen", "enabled": True,
+        "source": {"kind": "geoserver-wfs", "workspace": "public", "typeName": "public:flurstuecke",
+                   "srsName": "EPSG:4326", "geometryMode": "classified-water-polygons", "versionPolicy": "wfs-live"},
+        "renderer": {"kind": "water-polygons", "style": {"color": "#3c91b5", "opacity": 0.88,
+                     "verticalOffset": 0.12, "sampleStep": 1.0}},
+        "semantics": {"role": "water-area", "classificationSource": True},
+    },
+    {
+        "id": "bridge-placeholders", "datasetId": "strassendaten", "label": "Abgeleitete Bruecken",
+        "enabled": True,
+        "source": {"kind": "geoserver-wfs", "workspace": "public", "typeName": "public:strassendaten",
+                   "srsName": "EPSG:4326", "geometryMode": "road-water-crossings", "versionPolicy": "wfs-live"},
+        "renderer": {"kind": "bridge-decks", "style": {"color": "#b6afa2", "opacity": 1,
+                     "surfaceWidth": 6, "verticalOffset": .15, "sampleStep": 1}},
+        "semantics": {"role": "bridge-placeholder", "classificationSource": False},
     },
 )
 
@@ -505,6 +530,8 @@ class OrchestratorOverlayClient:
 class GeoServerWfsClient:
     def __init__(self, config: OverlayPipelineConfig) -> None:
         self.config = config
+        self._responses: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+        self._lock = RLock()
 
     def feature_collection(
         self,
@@ -526,6 +553,12 @@ class GeoServerWfsClient:
             "count": str(definition.max_features),
         }
         workspace = quote(definition.workspace, safe="")
+        cache_key = (workspace, tuple(sorted(params.items())))
+        with self._lock:
+            cached = self._responses.get(cache_key)
+            if cached and time.monotonic() - cached[0] < self.config.tile_cache_seconds:
+                self._responses.move_to_end(cache_key)
+                return cached[1]
         # count is a total budget, not a page size. Never expand the scope by
         # following numberMatched pages while the user moves or zooms the map.
         payload = self._page(workspace, params)
@@ -537,8 +570,16 @@ class GeoServerWfsClient:
             matched = int(payload.get("numberMatched", payload.get("totalFeatures")))
         except (TypeError, ValueError):
             matched = len(features)
-        return {**payload, "features": features, "numberReturned": len(features),
-                "limited": matched > len(features) or len(features) == definition.max_features}
+        result = {**payload, "features": features, "numberReturned": len(features),
+                  "limited": matched > len(features) or len(features) == definition.max_features}
+        with self._lock:
+            # At most 128 x 256 KiB of serialized WFS payload, shared by parcel
+            # boundaries and water classification. Large responses are not held.
+            if len(json.dumps(result, ensure_ascii=True)) <= 256 * 1024:
+                self._responses[cache_key] = (time.monotonic(), result)
+            while len(self._responses) > 128:
+                self._responses.popitem(last=False)
+        return result
 
     def _page(self, workspace, params):
         url = f"{self.config.geoserver_base_url}/{workspace}/ows?{urlencode(params)}"
@@ -694,6 +735,8 @@ class GeodataOverlayService:
         self.orchestrator = orchestrator or OrchestratorOverlayClient(config)
         self.wfs = wfs or GeoServerWfsClient(config)
         self._tiles: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        self._rivers: OrderedDict[tuple, tuple[float, Any, bool, tuple]] = OrderedDict()
+        self._bridges: OrderedDict[tuple, tuple[float, list, bool]] = OrderedDict()
         # Adjacent WFS tiles repeat entire parcel rings. Reuse exact projected
         # vertices in the immutable Earth reference frame, before clipping.
         self._local_vertices: OrderedDict[tuple[str, float, float], tuple[float, float]] = OrderedDict()
@@ -724,6 +767,76 @@ class GeodataOverlayService:
             if len(self._local_vertices) > 32_768:
                 self._local_vertices.popitem(last=False)
         return projected
+
+    def _river_context(self, definition, provider, reference, bounds):
+        from src.geodata.river_geometry import build_rivers, VERSION
+        water_definition = definition if definition.semantic_role == 'watercourse' else OverlayDefinition.from_mapping(
+            next(d for d in DEFAULT_OVERLAY_DEFINITIONS if d['id'] == 'watercourses'))
+        # A bounded halo covers widths, smoothing and bridge abutments. Adjacent
+        # chunks reuse the same source window; clipping happens only afterwards.
+        context = (math.floor(bounds[0]/256)*256-256, math.floor(bounds[1]/256)*256-256,
+                   math.ceil(bounds[2]/256)*256+256, math.ceil(bounds[3]/256)*256+256)
+        key = (reference, water_definition, context, VERSION)
+        with self._lock:
+            cached = self._rivers.get(key)
+            if cached and time.monotonic()-cached[0] < self.config.tile_cache_seconds:
+                self._rivers.move_to_end(key)
+                return cached[1:]
+        corners = [_local_to_wgs84(provider,x,z) for x,z in (
+            (context[0],context[1]),(context[2],context[1]),(context[2],context[3]),(context[0],context[3]))]
+        bbox = (min(p[0] for p in corners),min(p[1] for p in corners),max(p[0] for p in corners),max(p[1] for p in corners))
+        water = self.wfs.feature_collection(water_definition,bbox)
+        parcel_definition = OverlayDefinition.from_mapping(next(d for d in DEFAULT_OVERLAY_DEFINITIONS if d['id']=='parcel-boundaries'))
+        try:
+            parcels = self.wfs.feature_collection(parcel_definition,bbox)
+        except Exception:
+            parcels = {'features':[], 'limited':True}
+        rivers, limited = build_rivers(water.get('features') or [],parcels.get('features') or [],
+            lambda lon,lat:self._project_vertex(provider,reference,lon,lat),context,water_definition.surface_width)
+        limited = limited or bool(water.get('limited')) or bool(parcels.get('limited'))
+        with self._lock:
+            self._rivers[key] = (time.monotonic(),rivers,limited,bbox)
+            while len(self._rivers)>32:
+                self._rivers.popitem(last=False)
+        return rivers, limited, bbox
+
+    def _river_tile(self, definition, publication, provider, reference, bounds, chunk_x, chunk_z):
+        from src.geodata.river_geometry import river_triangles, bridge_decks, VERSION
+        rivers, limited, bbox = self._river_context(definition,provider,reference,bounds)
+        source = {'kind':'geoserver-wfs','typeName':definition.type_name,'geometryVersion':VERSION,
+                  'hydraulicSimulation':False,'heightSource':'derived-terrain-surface'}
+        if definition.semantic_role == 'bridge-placeholder':
+            from shapely.geometry import Polygon, box
+            key = (reference,definition,bbox,VERSION)
+            with self._lock:
+                cached = self._bridges.get(key)
+            if not cached or time.monotonic()-cached[0]>=self.config.tile_cache_seconds:
+                roads = self.wfs.feature_collection(definition,bbox)
+                # Derive each source window once, then distribute stable whole
+                # deck records to intersecting tiles. The editor deduplicates IDs.
+                context_bounds=(math.floor(bounds[0]/256)*256-256,math.floor(bounds[1]/256)*256-256,
+                                math.ceil(bounds[2]/256)*256+256,math.ceil(bounds[3]/256)*256+256)
+                all_decks,truncated = bridge_decks(roads.get('features') or [],rivers,
+                    lambda lon,lat:self._project_vertex(provider,reference,lon,lat),context_bounds)
+                cached=(time.monotonic(),all_decks,truncated or bool(roads.get('limited')))
+                with self._lock:
+                    self._bridges[key]=cached
+                    while len(self._bridges)>32:
+                        self._bridges.popitem(last=False)
+            extent=box(*bounds)
+            decks=[d for d in cached[1] if Polygon(d['corners']).intersects(extent)]
+            geometry = {'type':'BridgeDecks','dimensions':'world-xz','coordinates':[d['corners'] for d in decks], 'decks':decks}
+            source.update({'classification':'inferred-road-water-crossing','surveyed':False,
+                           'waterTypeName':'public:hochwassergefahren','bankTypeName':'public:flurstuecke'})
+            limited = limited or cached[2]
+        else:
+            triangles,samples,sources = river_triangles(rivers,bounds)
+            geometry = {'type':'Triangles','dimensions':'world-xz','coordinates':triangles,'heightSamples':samples}
+            source['widthSources'] = sources
+        return {**definition.public_contract(),'renderMode':'bridge-decks' if definition.semantic_role=='bridge-placeholder' else 'water-polygons',
+                'releaseKey':_text(publication.get('release_key')),
+                'tileKey':f'{chunk_x}:{chunk_z}','source':source,'geometry':geometry,
+                'stats':{'featureCount':len(rivers),'limited':limited,'emittedSegmentCount':len(geometry['coordinates'])}}
 
     def _tile_item(
         self,
@@ -774,6 +887,21 @@ class GeodataOverlayService:
         max_z = min_z + int(chunk_size)
         if local_bounds is not None:
             min_x, min_z, max_x, max_z = local_bounds
+        if definition.semantic_role in {'watercourse','bridge-placeholder'}:
+            try:
+                item = self._river_tile(definition,publication,provider,reference_fingerprint,
+                                        (min_x,min_z,max_x,max_z),chunk_x,chunk_z)
+            except Exception:
+                if cached:
+                    stale = dict(cached[1])
+                    stale['source'] = {**dict(stale.get('source') or {}), 'stale': True}
+                    return stale
+                raise
+            with self._lock:
+                if len(self._tiles)>=2048:
+                    self._tiles.pop(min(self._tiles,key=lambda key:self._tiles[key][0]),None)
+                self._tiles[cache_key]=(now,item)
+            return dict(item)
         corners = (
             _local_to_wgs84(provider, min_x, min_z),
             _local_to_wgs84(provider, max_x, min_z),
@@ -803,6 +931,15 @@ class GeodataOverlayService:
         if isinstance(features, Sequence):
             for feature in features:
                 if not isinstance(feature, Mapping):
+                    continue
+                from src.geodata.water_features import is_water_area, water_area_triangles
+                if definition.semantic_role == 'water-area':
+                    if not is_water_area(feature):
+                        continue
+                    feature_count += 1
+                    segments.extend(water_area_triangles(feature,
+                        lambda lon, lat: self._project_vertex(provider, reference_fingerprint, lon, lat),
+                        (min_x, min_z, max_x, max_z)))
                     continue
                 if geographic_circle is not None:
                     from src.geodata.parcel_context import parcel_intersects_circle
@@ -847,9 +984,11 @@ class GeodataOverlayService:
                 "srsName": definition.srs_name,
                 "geometryMode": definition.geometry_mode,
                 "versionPolicy": definition.version_policy,
+                **({'heightSource': 'derived-terrain-surface',
+                    'hydraulicSimulation': False} if definition.semantic_role == 'water-area' else {}),
             },
             "geometry": {
-                "type": "MultiLineString",
+                "type": "Triangles" if definition.render_mode == 'water-polygons' else "MultiLineString",
                 "dimensions": "world-xz",
                 "coordinates": segments,
             },

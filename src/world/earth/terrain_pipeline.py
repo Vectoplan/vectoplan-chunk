@@ -33,9 +33,9 @@ from ...geodata.fixed_projects import DIGITAL_ELEVATION_MODEL
 from ...georeferencing.earth_grid import LocalEarthPosition
 
 
-TERRAIN_PIPELINE_VERSION: Final[str] = 'earth-dgm5-terrain.v5'
-CACHE_SCHEMA_VERSION: Final[str] = 'earth-terrain-chunk-cache.v6'
-COLUMN_CACHE_SCHEMA_VERSION: Final[str] = 'earth-terrain-column-cache.v4'
+TERRAIN_PIPELINE_VERSION: Final[str] = 'earth-dgm5-terrain.v6'
+CACHE_SCHEMA_VERSION: Final[str] = 'earth-terrain-chunk-cache.v7'
+COLUMN_CACHE_SCHEMA_VERSION: Final[str] = 'earth-terrain-column-cache.v5'
 REGION_CACHE_SCHEMA_VERSION: Final[str] = 'earth-terrain-region-cache.v1'
 PALETTE: Final[tuple[str, ...]] = (
     'system_terrain_humus',
@@ -250,11 +250,21 @@ class OrchestratorGeodataClient:
         radius_m: float,
     ) -> dict[str, Any]:
         dataset = quote(dataset_id, safe='')
-        return self._request(
-            f'/admin/api/production-publications/{dataset}/terrain-grid',
-            method='POST',
-            payload={'points': points, 'radius_m': radius_m},
-        )
+        combined = None
+        for start in range(0, len(points), 480):
+            page = self._request(
+                f'/admin/api/production-publications/{dataset}/terrain-grid', method='POST',
+                payload={'points': points[start:start+480], 'radius_m': radius_m})
+            if combined is None:
+                combined = {**page, 'items': list(page.get('items') or []), 'counts': dict(page.get('counts') or {})}
+            else:
+                if page.get('release_key') != combined.get('release_key'):
+                    raise TerrainSourceError('Die DGM-Version änderte sich während der Rasterabfrage.')
+                combined['items'].extend(page.get('items') or [])
+                combined['source_partial'] = combined.get('source_partial', False) or page.get('source_partial', False)
+                for key, value in (page.get('counts') or {}).items():
+                    combined['counts'][key] = combined['counts'].get(key, 0) + value
+        return combined or {'items': [], 'counts': {}}
 
 
 class TerrainChunkCache:
@@ -665,6 +675,10 @@ def apply_earth_surface_shell(
     origin_y = chunk_y * chunk_size
     implicit_count = 0
     visible_solid_count = 0
+    corners = ((chunk.get('metadata') or {}).get('terrainSurface') or {}).get('cornerHeights')
+    stride = chunk_size + 1
+    valid_corners = isinstance(corners, list) and len(corners) == stride ** 2 and all(
+        isinstance(v, (int, float)) and math.isfinite(v) for v in corners)
     for local_z in range(chunk_size):
         for local_x in range(chunk_size):
             column_index = local_x + chunk_size * local_z
@@ -672,6 +686,13 @@ def apply_earth_surface_shell(
                 surface_y = int(surfaces[column_index])
             except (TypeError, ValueError):
                 return False
+            # A steep cut can span many cells below the highest corner. Retain
+            # the whole intersected surface, plus the ordinary subsurface shell.
+            lowest_surface = min(corners[local_x + stride * local_z],
+                                 corners[local_x+1 + stride * local_z],
+                                 corners[local_x + stride * (local_z+1)],
+                                 corners[local_x+1 + stride * (local_z+1)]) if valid_corners else surface_y + 1
+            shell_floor = min(surface_y - shell_depth + 1, math.floor(lowest_surface) - shell_depth + 1)
             for local_y in range(chunk_size):
                 cell_index = local_x + chunk_size * (
                     local_y + chunk_size * local_z
@@ -682,7 +703,7 @@ def apply_earth_surface_shell(
                     return False
                 if value <= 0:
                     continue
-                if surface_y - (origin_y + local_y) >= shell_depth:
+                if origin_y + local_y < shell_floor:
                     cells[cell_index] = implicit_value
                     implicit_count += 1
                 else:
@@ -737,9 +758,11 @@ def _generated_content(
     terrain: Mapping[str, Any],
 ) -> dict[str, Any]:
     surface_shape = terrain.get('surfaceShape')
+    minimum_surface_y = min(surfaces)
     if isinstance(surface_shape, Mapping):
         corners = surface_shape.get('cornerHeights')
         if isinstance(corners, list) and len(corners) == (chunk_size + 1) ** 2:
+            minimum_surface_y = math.floor(min(corners))
             # Occupancy encloses the true surface. Only cells intersected by
             # the heightfield are cut; everything underneath stays a cube.
             stride = chunk_size + 1
@@ -786,7 +809,7 @@ def _generated_content(
         'contentHash': content_hash,
         'stats': {
             'nonAirCellCount': non_air,
-            'minimumSurfaceY': min(surfaces),
+            'minimumSurfaceY': min(minimum_surface_y, min(surfaces)),
             'maximumSurfaceY': max(surfaces),
             'terrain': public_terrain,
         },
@@ -886,11 +909,15 @@ def _interpolate_surface_values(
     anchor_height: float,
     surface_y: int,
     corners: Optional[list[float]] = None,
+    axis_z: Optional[list[float]] = None,
+    gradients: Optional[Mapping[tuple[int, int], tuple[float, float]]] = None,
+    normals: Optional[list[float]] = None,
 ) -> tuple[list[int], int]:
+    axis_z = axis_z if axis_z is not None else axis
     surfaces: list[int] = []
     missing = 0
     for local_z in range(chunk_size):
-        z0, z1, tz = _axis_bounds(axis, float(local_z) + 0.5)
+        z0, z1, tz = _axis_bounds(axis_z, float(local_z) + 0.5)
         for local_x in range(chunk_size):
             x0, x1, tx = _axis_bounds(axis, float(local_x) + 0.5)
             values: list[float] = []
@@ -906,7 +933,7 @@ def _interpolate_surface_values(
             surfaces.append(int(round(height - anchor_height + surface_y)))
     if corners is not None:
         for local_z in range(chunk_size + 1):
-            z0, z1, tz = _axis_bounds(axis, float(local_z))
+            z0, z1, tz = _axis_bounds(axis_z, float(local_z))
             for local_x in range(chunk_size + 1):
                 x0, x1, tx = _axis_bounds(axis, float(local_x))
                 values = [float(samples.get(key, anchor_height))
@@ -914,6 +941,13 @@ def _interpolate_surface_values(
                 height = ((values[0] * (1-tx) + values[1] * tx) * (1-tz)
                           + (values[2] * (1-tx) + values[3] * tx) * tz)
                 corners.append(round(height - anchor_height + surface_y + 1, 6))
+                if normals is not None:
+                    g = [((gradients or {}).get(key) or (0.0, 0.0))
+                         for key in ((x0, z0), (x1, z0), (x0, z1), (x1, z1))]
+                    dx, dz = [((g[0][i]*(1-tx)+g[1][i]*tx)*(1-tz)
+                               +(g[2][i]*(1-tx)+g[3][i]*tx)*tz) for i in (0, 1)]
+                    length = math.sqrt(dx*dx + 1 + dz*dz)
+                    normals.extend((round(-dx/length, 7), round(1/length, 7), round(-dz/length, 7)))
     return surfaces, missing
 
 
@@ -1553,8 +1587,10 @@ def generate_earth_terrain_chunk(
                 Decimal(reference_local.z),
             )
             points.append({'id': 'anchor', 'lon': anchor_lon, 'lat': anchor_lat})
-            axis = _sample_axis(chunk_size, active_config.sample_step_m)
-            for sample_z, local_z in enumerate(axis):
+            from .terrain_reconstruction import RECONSTRUCTION, sample_axis, reconstruct_samples
+            axis = sample_axis(chunk_size, active_config.sample_step_m, chunk_x * chunk_size)
+            axis_z = sample_axis(chunk_size, active_config.sample_step_m, chunk_z * chunk_size)
+            for sample_z, local_z in enumerate(axis_z):
                 for sample_x, local_x in enumerate(axis):
                     world_x = Decimal(chunk_x * chunk_size) + Decimal(str(local_x))
                     world_z = Decimal(chunk_z * chunk_size) + Decimal(str(local_z))
@@ -1589,18 +1625,20 @@ def generate_earth_terrain_chunk(
                     'Für diesen Chunk enthält der freigegebene DGM-Release keine Höhenwerte.'
                 )
             anchor_item = items.get('anchor') or {}
-            anchor_height = (
-                float(anchor_item['value'])
-                if anchor_item.get('found') and anchor_item.get('value') is not None
-                else sorted(found_values)[len(found_values) // 2]
-            )
+            if not anchor_item.get('found') or anchor_item.get('value') is None or not math.isfinite(float(anchor_item['value'])):
+                raise TerrainSourceError('Die gemeinsame DGM-Ankerhöhe fehlt; chunkweise Höhenursprünge sind unzulässig.')
+            anchor_height = float(anchor_item['value'])
             samples: dict[tuple[int, int], float] = {}
-            for sample_z in range(len(axis)):
+            for sample_z in range(len(axis_z)):
                 for sample_x in range(len(axis)):
                     item = items.get(f'sample:{sample_x}:{sample_z}') or {}
-                    if item.get('found') and item.get('value') is not None:
+                    if item.get('found') and item.get('value') is not None and math.isfinite(float(item['value'])):
                         samples[(sample_x, sample_z)] = float(item['value'])
+            samples, gradients, axis, axis_z = reconstruct_samples(samples, axis, axis_z)
+            if len(samples) != len(axis) * len(axis_z):
+                raise TerrainSourceError('Das DGM-Raster hat nicht überbrückbare Datenlücken.')
             surface_corners = []
+            surface_normals: list[float] = []
             surfaces, missing = _interpolate_surface_values(
                 chunk_size=chunk_size,
                 axis=axis,
@@ -1608,9 +1646,11 @@ def generate_earth_terrain_chunk(
                 anchor_height=anchor_height,
                 surface_y=int(getattr(world, 'surface_y', 0) or 0),
                 corners=surface_corners,
+                axis_z=axis_z, gradients=gradients, normals=surface_normals,
             )
             terrain = {
                 'surfaceShape': {'schemaVersion': 'terrain-cut-cells.v1', 'cornerHeights': surface_corners,
+                                 'cornerNormals': surface_normals, 'reconstruction': RECONSTRUCTION,
                                  'sampleStepM': active_config.sample_step_m},
                 'status': 'dgm',
                 'fallback': False,
@@ -1621,6 +1661,7 @@ def generate_earth_terrain_chunk(
                 'anchorElevationM': anchor_height,
                 'anchorPolicy': 'project-reference-dgm-height',
                 'sampleStepM': active_config.sample_step_m,
+                'reconstruction': RECONSTRUCTION,
                 'samplePointCount': len(points) - 1,
                 'missingSampleUses': missing,
                 'queryCounts': dict(response.get('counts') or {}),

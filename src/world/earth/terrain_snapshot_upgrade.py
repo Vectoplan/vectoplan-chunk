@@ -136,13 +136,15 @@ def merge_untouched_terrain(content: Mapping[str, Any], generated: Mapping[str, 
 
 def upgrade_legacy_terrain_snapshot(*, snapshot: Any, content: dict[str, Any], world: Any) -> dict[str, Any]:
     from .terrain_pipeline import generate_earth_terrain_chunk, get_default_terrain_config
+    from .terrain_reconstruction import RECONSTRUCTION
     shape = (content.get('metadata') or {}).get('terrainSurface')
     if shape:
         terrain = content.get('terrain') or (content.get('stats') or {}).get('terrain') or {}
         resolution = shape.get('sampleStepM') or terrain.get('sampleStepM')
         # Previously upgraded 32-m snapshots still need the real 1-m surface.
         # The same complete edit history protects every user-modified cell.
-        if isinstance(resolution, (int, float)) and resolution <= get_default_terrain_config().sample_step_m:
+        if (isinstance(resolution, (int, float)) and resolution <= get_default_terrain_config().sample_step_m
+                and shape.get('reconstruction') == RECONSTRUCTION):
             return content
     if str(getattr(world, 'template_id', '')).lower() != 'earth' and str(getattr(world, 'provider_world_id', '')).lower() != 'earth':
         return content
