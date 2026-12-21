@@ -101,8 +101,7 @@ class _Client:
             point_id = str(point['id'])
             elevation = 100.0
             if point_id.startswith('sample:'):
-                _, sample_x, sample_z = point_id.split(':')
-                elevation += (int(sample_x) + int(sample_z)) / 2.0
+                elevation += (round((point['lon']-10)*100000, 6) + round((point['lat']-49)*100000, 6)) / 2.0
             items.append({'id': point_id, 'found': True, 'value': elevation})
         return {
             'ok': True,
@@ -182,9 +181,9 @@ def test_dgm_chunk_is_release_cached(tmp_path):
     assert second['terrain']['cache']['status'] == 'hit'
     assert second['contentHash'] == first['contentHash']
     assert client.grid_calls == 1
-    # Sampling includes both chunk edges so adjacent cut surfaces share vertices.
-    assert first['terrain']['samplePointCount'] == 289
-    assert first['terrain']['queryCounts']['requested'] == 290
+    # Sampling includes both chunk edges and a two-metre reconstruction halo.
+    assert first['terrain']['samplePointCount'] == 441
+    assert first['terrain']['queryCounts']['requested'] == 442
 
 
 def test_vertical_chunks_reuse_release_column_cache(tmp_path):
@@ -253,7 +252,7 @@ def test_ready_dgm_keeps_one_metre_relief_even_when_project_overview_exists(tmp_
 
     assert result['terrain']['status'] == 'dgm'
     assert result['terrain']['sampleStepM'] == 1
-    assert result['terrain']['samplePointCount'] == 289
+    assert result['terrain']['samplePointCount'] == 441
     assert result['metadata']['terrainSurface']['sampleStepM'] == 1
     assert client.grid_calls == 1
     assert max(result['metadata']['terrainSurface']['cornerHeights']) == 17

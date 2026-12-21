@@ -10,6 +10,10 @@ Kurz gesagt:
 
 Für Earth-Welten ist zusätzlich die produktive DGM-Pipeline angeschlossen. Die vollständige serviceübergreifende Beschreibung einschließlich Freigabe, Höhenindex, Releasewechsel, Cache-Schichten, RLE-Batches, Karten-Prefetch, Spawn, Meshing und Live-Diagnose steht in [`docs/EARTH_DGM_PIPELINE.md`](docs/EARTH_DGM_PIPELINE.md).
 
+Die Korrektur steiler Geländeschalen, die kontinuierliche Rekonstruktion und die
+Gewässerableitung aus WFS/Flurstücken beschreibt
+[`docs/TERRAIN_AND_WATER.md`](docs/TERRAIN_AND_WATER.md), einschließlich Genauigkeitsgrenzen.
+
 Der aktuelle Vertrag für Flurstücksauswahl, Grundstücksraster, WorldEdit und
 semantische Polygon-Platzierungen ist in
 [`../vectoplan-editor/docs/PARCEL_GRID_AND_WORLDEDIT.md`](../vectoplan-editor/docs/PARCEL_GRID_AND_WORLDEDIT.md)

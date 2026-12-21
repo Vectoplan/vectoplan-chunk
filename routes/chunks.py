@@ -2444,6 +2444,7 @@ def _compact_placement_semantics(
             "storeyHeightMm": metadata.get(
                 "storeyHeightMm", metadata.get("storey_height_mm")
             ),
+            "modelGeometryMm": metadata.get("modelGeometryMm") if isinstance(metadata.get("modelGeometryMm"), dict) else None,
             "placementPolicy": _first_text(
                 metadata.get("placementPolicy"), metadata.get("placement_policy")
             ),
