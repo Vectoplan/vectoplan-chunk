@@ -2451,6 +2451,20 @@ def _compact_placement_semantics(
         }.items()
         if value not in (None, "")
     }
+    # Only forward bounded identity fields. Geometry, recipes and project details
+    # already belong to the canonical Core snapshot. Invalid projection markers
+    # stay visible as such so an orphan cannot become a fresh billable object.
+    if "cadProjection" in metadata and model_context.get("source") in ("vectoplan-cad", "vectoplan-editor"):
+        ref = _json_mapping(metadata.get("cadProjection"))
+        if (ref.get("schema") == "vp-cad-projection/1"
+                and type(ref.get("revision")) is int and ref["revision"] > 0
+                and all(isinstance(ref.get(k), str) and 0 < len(ref[k]) <= maximum
+                        for k, maximum in (("sourceId", 180), ("scope", 100), ("key", 100)))):
+            model_context["cadProjection"] = {
+                k: ref[k] for k in ("schema", "sourceId", "scope", "key", "revision")
+            }
+        else:
+            model_context["cadProjection"] = {"invalid": True}
     family_id = _first_text(
         context.get("familyId"),
         library_ref.get("familyId"),
@@ -2784,7 +2798,11 @@ def get_project_world_user_placements(project_id: str, world_id: str):
                         "objectInstanceId": entry["objectInstanceId"],
                         "objectTypeId": entry["objectTypeId"],
                         "footprint": _make_json_safe(object_footprint or {}, max_depth=20),
-                    } if object_footprint else None,
+                    # A CAD projection may be a single cell without a footprint.
+                    # Core still needs its instance ID to resolve the source once.
+                    } if object_footprint or (
+                        entry["objectInstanceId"] and (semantics.get("model") or {}).get("cadProjection")
+                    ) else None,
                 }
             )
         page = entries
