@@ -2154,6 +2154,38 @@ def get_project_world_active_editor_dataset_chunk(project_id: str, world_id: str
         return _error_response(exc, code=code, status_code=409)
 
 
+@chunks_bp.post("/projects/<project_id>/worlds/<world_id>/chunks/revisions")
+def read_materialized_revisions(project_id: str, world_id: str):
+    """Reconcile a bounded working set, including tombstones, without materializing terrain."""
+    import re
+    try:
+        if not 0 < (request.content_length or 0) <= 32768:
+            raise ValueError("chunk keys")
+        body = request.get_json(silent=True)
+        keys = body.get("keys") if isinstance(body, dict) else None
+        if (not isinstance(keys, list) or not 1 <= len(keys) <= 256
+                or not all(isinstance(k, str) and re.fullmatch(r"-?[0-9]{1,12}:-?[0-9]{1,12}:-?[0-9]{1,12}", k)
+                           for k in keys)):
+            raise ValueError("chunk keys")
+        _, _, world = _resolve_project_world_context(project_id, world_id)
+        # A global event id isn't a commit clock. Use each snapshot's own
+        # transactionally recorded revision and event reference as its cursor.
+        s = ChunkSnapshot
+        rows = db.session.query(s.chunk_key, s.chunk_revision, s.chunk_version, s.last_event_id,
+                                s.status, s.deleted_at).filter(s.world_db_id == world.id,
+                                                             s.chunk_key.in_(set(keys))).all()
+        versions = {k: dict(revision=int(n or 0), version=v, event=e,
+                            removed=deleted is not None or status != "active")
+                    for k,n,v,e,status,deleted in rows}
+        response = jsonify(ok=True, versions=versions)
+        response.cache_control.no_store = True
+        return response
+    except ValueError as exc:
+        return _error_response(exc, code="invalid_chunk_revision_request", status_code=400)
+    except Exception as exc:
+        return _error_response(exc)
+
+
 @chunks_bp.get("/projects/<project_id>/worlds/<world_id>/chunks/index")
 def get_project_world_chunk_index(project_id: str, world_id: str):
     """List lightweight coordinates for materialized project chunks."""

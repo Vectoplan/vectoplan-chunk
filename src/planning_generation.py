@@ -109,7 +109,8 @@ def replay_result(command, payload):
     """Reject identity reuse for a different edit; never infer from geometry."""
     if command.request_payload_json != payload:
         raise ValueError("commandId already belongs to a different command payload.")
-    if command.command_status != "applied":
+    if command.command_status != "applied" and not (
+            command.command_status=="noop" and payload.get("sessionId")=="vectoplan-cad"):
         raise ValueError("The previous command has not completed successfully.")
     return {**(command.result_payload_json or {}), "commandType": command.command_type,
             "affectedCells": [], "replayed": True}

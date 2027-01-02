@@ -4951,12 +4951,18 @@ def _execute_command(
     universe: Universe,
     world: WorldInstance,
     payload: Mapping[str, Any],
+    world_locked: bool = False,
 ) -> tuple[WorldCommandLog, dict[str, Any]]:
     """Create command log and execute command."""
+    cad_batch = payload.get("type") == "CadCommandBatch"
+    if cad_batch:
+        from src import cad_batch as batch
+        batch.validate(payload, _get_max_object_batch_commands())
     # The bounded LoD2 importer takes the same row lock before inspecting edits.
-    # Serialize mutations in these opted-in worlds so import cannot race a user
-    # command and restore an intentionally removed cell. No lock on other worlds.
-    if payload.get("commandId") or (world.metadata_json or {}).get("lod2Buildings", {}).get("enabled") is True:
+    # Also serialize requests with a command id before looking up a receipt.
+    # A concurrent retry must wait for the first transaction to finish.
+    if not world_locked and (payload.get("commandId") or
+            (world.metadata_json or {}).get("lod2Buildings", {}).get("enabled") is True):
         from sqlalchemy import select
         db.session.execute(select(WorldInstance.id).where(WorldInstance.id == world.id).with_for_update()).one()
     requested_id = payload.get("commandId")
@@ -4967,8 +4973,13 @@ def _execute_command(
             if existing.world_db_id != world.id or existing.project_db_id != project.id:
                 raise ValueError("commandId already belongs to another world.")
             from src.planning_generation import replay_result
-            return existing, replay_result(existing, payload)
-    command_type = _normalize_command_type(
+            replay = replay_result(existing, payload)
+            if cad_batch:
+                replay["commandType"] = "CadCommandBatch"
+            return existing, replay
+    # Keep the existing batch receipt taxonomy. The wire type identifies the
+    # narrower CAD operation and remains part of its immutable request.
+    command_type = "ObjectBatch" if cad_batch else _normalize_command_type(
         payload.get("type")
         or payload.get("commandType")
         or payload.get("command_type")
@@ -5033,6 +5044,14 @@ def _execute_command(
             user_id=user_id,
             session_id=session_id,
         )
+    elif cad_batch:
+        def execute_child(command):
+            return _execute_command(project=project, universe=universe, world=world, payload=command,
+                                    world_locked=True)
+        result = batch.apply(payload, execute_child, _get_max_object_batch_affected_cells())
+        _mark_command_applied(command_log, changed=result["changed"],
+                              affected_chunks_json=result["changedChunks"],
+                              event_count=len(result["eventIds"]), result_payload_json=result)
     elif command_type == "ObjectBatch":
         result = _execute_object_batch(
             project=project,
@@ -5139,6 +5158,10 @@ def _serialize_command_result(
     if isinstance(result.get("worldEdit"), Mapping):
         body["worldEdit"] = _make_json_safe(result.get("worldEdit"), max_depth=35)
 
+    if result.get("replayed"):
+        body["replayed"] = True
+    if result.get("atomic") and result.get("steps"):
+        body.update(atomic=True, steps=result["steps"], replayed=bool(result.get("replayed")))
     if isinstance(result.get("objectBatch"), Mapping):
         body["objectBatch"] = _make_json_safe(result.get("objectBatch"), max_depth=35)
 
